@@ -2884,6 +2884,17 @@ LANGUAGES = {
         "mods_search_placeholder": "Пошук мода за назвою...",
         "mods_summary": "У профілі увімкнено: {}  ·  встановлено: {} у mod + {} Workshop ({})\nВідсутні: {}  ·  Без версії для поточної гри: {}  ·  Не використовуються жодним профілем: {} ({})",
         "mods_order_head": "Увімкнені моди профілю: {}  (згори — найвищий пріоритет, як у менеджері модів гри)",
+        "mods_order_drag_hint": "✋ Щоб змінити порядок, перетягніть мод мишею або виберіть його й натисніть ⤒ ▲ ▼ ⤓ праворуч (чи Alt+↑ / Alt+↓, Alt+Home / Alt+End).",
+        "modorder_pending": "✋ Порядок змінено: переміщено модів — {}. У профіль ще не записано.",
+        "btn_modorder_save": "💾 Зберегти порядок",
+        "btn_modorder_discard": "✖ Відмінити",
+        "modorder_clear_filter": "Щоб переміщувати моди, очистіть пошук.",
+        "modorder_changed": "Список модів у profile.sii змінився (можливо, його перезаписала гра). Розставте моди ще раз.",
+        "modorder_drop_confirm": "Новий порядок модів ще не збережено, і він загубиться. Продовжити?",
+        "modorder_tip_top": "У самий верх (найвищий пріоритет)",
+        "modorder_tip_up": "На одну позицію вище",
+        "modorder_tip_down": "На одну позицію нижче",
+        "modorder_tip_bottom": "У самий низ (найнижчий пріоритет)",
         "mods_note_missing": "немає на диску",
         "mods_note_outdated": "немає версії для {}",
         "mods_no_problems": "✅ Проблем не знайдено: усі увімкнені моди на місці й мають версію для поточної гри.",
@@ -3585,6 +3596,17 @@ LANGUAGES = {
         "mods_search_placeholder": "Search mods by name...",
         "mods_summary": "Enabled in profile: {}  ·  installed: {} in mod + {} Workshop ({})\nMissing: {}  ·  No version for current game: {}  ·  Not used by any profile: {} ({})",
         "mods_order_head": "Enabled mods of this profile: {}  (top — highest priority, as in the in-game Mod Manager)",
+        "mods_order_drag_hint": "✋ To change the order, drag a mod with the mouse, or select it and press ⤒ ▲ ▼ ⤓ on the right (or Alt+↑ / Alt+↓, Alt+Home / Alt+End).",
+        "modorder_pending": "✋ Order changed: {} mods moved. Not written to the profile yet.",
+        "btn_modorder_save": "💾 Save order",
+        "btn_modorder_discard": "✖ Discard",
+        "modorder_clear_filter": "Clear the search to move mods.",
+        "modorder_changed": "The mod list in profile.sii has changed (the game may have rewritten it). Arrange the mods again.",
+        "modorder_drop_confirm": "The new mod order is not saved yet and will be lost. Continue?",
+        "modorder_tip_top": "To the very top (highest priority)",
+        "modorder_tip_up": "One position up",
+        "modorder_tip_down": "One position down",
+        "modorder_tip_bottom": "To the very bottom (lowest priority)",
         "mods_note_missing": "not on disk",
         "mods_note_outdated": "no version for {}",
         "mods_no_problems": "✅ No problems: all enabled mods are present and have a version for the current game.",
@@ -6362,7 +6384,29 @@ class TruckControlsApp(ctk.CTk):
         self.mods_tree.configure(yscrollcommand=sb.set)
         self.mods_tree.bind("<<TreeviewSelect>>", lambda e: self._on_mod_selected())
         self.mods_tree.bind("<Double-1>", lambda e: self.mod_reveal_selected())
+        # Ручна зміна порядку: перетягування мишею та Alt+стрілки (лише у виді «Порядок»)
+        self.mods_tree.bind("<ButtonPress-1>", self._mods_drag_start, add="+")
+        self.mods_tree.bind("<B1-Motion>", self._mods_drag_motion, add="+")
+        self.mods_tree.bind("<ButtonRelease-1>", self._mods_drag_end, add="+")
+        for key, where in (("<Alt-Up>", "up"), ("<Alt-Down>", "down"), ("<Alt-Home>", "top"), ("<Alt-End>", "bottom")):
+            self.mods_tree.bind(key, lambda e, w=where: self.mod_move_selected(w))
         self._mods_rows = {}
+
+        # Смуга незбереженого порядку: з'являється після ручного переміщення
+        self.mods_order_bar = ctk.CTkFrame(body, corner_radius=10, fg_color="#3B2F0B")
+        self.mods_order_bar.grid(row=2, column=0, pady=(6, 0), sticky="ew")
+        self.mods_order_bar.grid_columnconfigure(0, weight=1)
+        self.lbl_mods_order = ctk.CTkLabel(
+            self.mods_order_bar, text="", font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=UA_YELLOW, justify="left", anchor="w")
+        self.lbl_mods_order.grid(row=0, column=0, padx=12, pady=6, sticky="ew")
+        ctk.CTkButton(self.mods_order_bar, text=self.t('btn_modorder_save'), height=30,
+                      fg_color=COLOR_SUCCESS, hover_color=COLOR_SUCCESS_HOVER,
+                      command=self.mods_order_save).grid(row=0, column=1, padx=(0, 6), pady=6)
+        ctk.CTkButton(self.mods_order_bar, text=self.t('btn_modorder_discard'), height=30, width=110,
+                      fg_color="#374151", hover_color="#4B5563",
+                      command=self.mods_order_discard).grid(row=0, column=2, padx=(0, 8), pady=6)
+        self.mods_order_bar.grid_remove()
 
         panel = ctk.CTkFrame(body, corner_radius=10, fg_color=COLOR_CARD_INNER, width=int(340 * scale))
         panel.grid(row=0, column=1, rowspan=2, padx=(10, 0), sticky="nsew")
@@ -6398,6 +6442,15 @@ class TruckControlsApp(ctk.CTk):
             command=self.mod_open_steam_page)
         # Увімкнути/вимкнути вибраний мод у профілі (текст і колір — залежно від стану мода)
         self.btn_mod_toggle = ctk.CTkButton(btns, text="", height=30, command=self.mod_toggle_selected)
+        # Кнопки переміщення вибраного мода (вид «Порядок»)
+        self.mod_move_row = ctk.CTkFrame(btns, fg_color="transparent")
+        for col, (sym, where) in enumerate((("⤒", "top"), ("▲", "up"), ("▼", "down"), ("⤓", "bottom"))):
+            self.mod_move_row.grid_columnconfigure(col, weight=1)
+            b = ctk.CTkButton(self.mod_move_row, text=sym, height=30, width=40, fg_color="#374151",
+                              hover_color="#4B5563", font=ctk.CTkFont(family="Segoe UI", size=14),
+                              command=lambda w=where: self.mod_move_selected(w))
+            b.grid(row=0, column=col, padx=2, sticky="ew")
+            Tooltip(b, self.t('modorder_tip_' + where))
         self._mod_info_token = 0
         self._mod_info_cache = {}
         self._mod_info_img = None
@@ -8713,6 +8766,9 @@ class TruckControlsApp(ctk.CTk):
         if is_game_running(self.current_game):
             messagebox.showwarning(self.t('dlg_warning'), self.t('modsort_game_running'))
             return
+        if not self._confirm_drop_pending():
+            return
+        self.render_mods_view()
         display = list(reversed(self._profile_active_mods()))
         if len(display) < 2:
             messagebox.showinfo("!", self.t('modsort_too_few'))
@@ -8779,15 +8835,16 @@ class TruckControlsApp(ctk.CTk):
             return
         self._apply_mod_sort(display, order)
 
-    def _apply_mod_sort(self, display: list, order: list):
+    def _apply_mod_sort(self, display: list, order: list, changed_key: str = 'modsort_changed') -> bool:
+        """Записує новий порядок (order — індекси display згори вниз). True, якщо записано."""
         if is_game_running(self.current_game):
             messagebox.showwarning(self.t('dlg_warning'), self.t('modsort_game_running'))
-            return
+            return False
         path = self.profile_item_path('profile.sii')
         n = len(display)
         try:
             if list(reversed(self._profile_active_mods())) != display:
-                raise ValueError(self.t('modsort_changed'))
+                raise ValueError(self.t(changed_key))
             raw = path.read_bytes()
             # Новий порядок задано згори вниз; у файлі active_mods[0] — найнижчий
             file_order = [n - 1 - order[n - 1 - k] for k in range(n)]
@@ -8796,13 +8853,131 @@ class TruckControlsApp(ctk.CTk):
             path.write_bytes(new)
         except Exception as e:
             messagebox.showerror(self.t('dlg_error'), str(e))
-            return
+            return False
         self._mod_sort_undo = (path, raw)
         self.btn_mods_sort_undo.grid()
-        self.logger.info(f"Mods auto-sorted: {path}")
+        self.logger.info(f"Mod order changed ({'manual' if changed_key != 'modsort_changed' else 'auto-sort'}): {path}")
+        self._mods_pending = None
         self.render_mods_view()
         self.set_status(self.t('modsort_done'))
         messagebox.showinfo("OK", self.t('modsort_done_msg'))
+        return True
+
+    # --- РУЧНА ЗМІНА ПОРЯДКУ МОДІВ ---
+    def _mods_view_index(self) -> int:
+        values = list(self.seg_mods_view.cget("values"))
+        return values.index(self.seg_mods_view.get()) if self.seg_mods_view.get() in values else 0
+
+    def _mods_order_editable(self) -> bool:
+        return (self._mods_view_index() == 0 and self.get_selected_profile_path() is not None
+                and getattr(self, 'installed_mods', None) is not None and not self.entry_mods_filter.get().strip())
+
+    def _mods_display_order(self, active: list) -> list:
+        """Порядок для виду «Порядок» (згори — найвищий пріоритет): незбережений ручний або з profile.sii.
+        Ручний відкидається, якщо змінився профіль або набір увімкнених модів."""
+        display = list(reversed(active))
+        pend = getattr(self, '_mods_pending', None)
+        if pend and pend[0] == self.get_selected_profile_path() and \
+                sorted(k[0] for k in pend[1]) == sorted(k[0] for k in display):
+            return pend[1]
+        self._mods_pending = None
+        return display
+
+    def _update_mod_order_bar(self, display: list | None = None):
+        pend = getattr(self, '_mods_pending', None)
+        if not pend:
+            self.mods_order_bar.grid_remove()
+            return
+        if display is None:
+            display = list(reversed(self._profile_active_mods()))
+        moved = sum(1 for a, b in zip(pend[1], display) if a[0] != b[0])
+        self.lbl_mods_order.configure(text=self.t('modorder_pending').format(moved))
+        self.mods_order_bar.grid()
+
+    def _mods_after_move(self):
+        tree = self.mods_tree
+        children = tree.get_children()
+        for i, iid in enumerate(children, 1):
+            tree.set(iid, "pos", i)
+        order = [self._mods_rows[iid] for iid in children]
+        display = list(reversed(self._profile_active_mods()))
+        changed = [k[0] for k in order] != [k[0] for k in display]
+        self._mods_pending = (self.get_selected_profile_path(), order) if changed else None
+        self._update_mod_order_bar(display)
+
+    def mod_move_selected(self, where: str):
+        """Переміщує вибраний мод: 'top', 'up', 'down', 'bottom'. Поки що лише на екрані — запис кнопкою «Зберегти»."""
+        if not self._mods_order_editable():
+            if self._mods_view_index() == 0 and self.entry_mods_filter.get().strip():
+                self.set_status(self.t('modorder_clear_filter'), ok=False)
+            return "break"
+        tree = self.mods_tree
+        sel = tree.selection()
+        if not sel:
+            return "break"
+        iid, n = sel[0], len(tree.get_children())
+        idx = tree.index(iid)
+        new = {"top": 0, "up": max(0, idx - 1), "down": min(n - 1, idx + 1), "bottom": n - 1}[where]
+        if new != idx:
+            tree.move(iid, "", new)
+            tree.see(iid)
+            self._mods_after_move()
+        return "break"
+
+    def _mods_drag_start(self, e):
+        self._drag_moved = False
+        self._drag_iid = self.mods_tree.identify_row(e.y) if self._mods_order_editable() else None
+
+    def _mods_drag_motion(self, e):
+        iid = getattr(self, '_drag_iid', None)
+        if not iid:
+            return
+        tree = self.mods_tree
+        # Біля краю таблиці — прокрутка, щоб можна було тягнути далі видимої частини
+        if e.y < 12:
+            tree.yview_scroll(-1, "units")
+        elif e.y > tree.winfo_height() - 12:
+            tree.yview_scroll(1, "units")
+        target = tree.identify_row(e.y)
+        if target and target != iid:
+            tree.move(iid, "", tree.index(target))
+            tree.configure(cursor="fleur")
+            self._drag_moved = True
+
+    def _mods_drag_end(self, e):
+        if getattr(self, '_drag_iid', None):
+            self.mods_tree.configure(cursor="")
+            if self._drag_moved:
+                self._mods_after_move()
+        self._drag_iid = None
+
+    def mods_order_save(self):
+        pend = getattr(self, '_mods_pending', None)
+        if not pend:
+            return
+        if pend[0] != self.get_selected_profile_path():
+            self.mods_order_discard()
+            return
+        display = list(reversed(self._profile_active_mods()))
+        pos = {k[0]: i for i, k in enumerate(display)}
+        if sorted(pos) != sorted(k[0] for k in pend[1]):
+            messagebox.showerror(self.t('dlg_error'), self.t('modorder_changed'))
+            self.mods_order_discard()
+            return
+        self._apply_mod_sort(display, [pos[k[0]] for k in pend[1]], changed_key='modorder_changed')
+
+    def mods_order_discard(self):
+        self._mods_pending = None
+        self.render_mods_view()
+
+    def _confirm_drop_pending(self) -> bool:
+        """Перед іншою зміною списку модів: незбережений ручний порядок буде втрачено — питаємо."""
+        if not getattr(self, '_mods_pending', None):
+            return True
+        if not messagebox.askyesno(self.t('dlg_warning'), self.t('modorder_drop_confirm')):
+            return False
+        self._mods_pending = None
+        return True
 
     def mods_sort_undo(self):
         undo = getattr(self, '_mod_sort_undo', None)
@@ -8836,6 +9011,9 @@ class TruckControlsApp(ctk.CTk):
         if is_game_running(self.current_game):
             messagebox.showwarning(self.t('dlg_warning'), self.t('modsort_game_running'))
             return
+        if not self._confirm_drop_pending():
+            return
+        self.render_mods_view()
         active = self._profile_active_mods()
         # Індекси — позиції записів у profile.sii (active_mods[k])
         groups = {"missing": [], "outdated": []}
@@ -8944,7 +9122,9 @@ class TruckControlsApp(ctk.CTk):
                 text = self.t('tweak_no_profile')
             else:
                 text = self.t('mods_order_head').format(len(active))
-                for i, (pkg, name) in enumerate(reversed(active), 1):
+                if len(active) > 1:
+                    text += "\n" + self.t('mods_order_drag_hint')
+                for i, (pkg, name) in enumerate(self._mods_display_order(active), 1):
                     add_row(pkg, name, i)
         elif view == 1:
             text = self.t('mods_all_head').format(len(mods))
@@ -8972,6 +9152,11 @@ class TruckControlsApp(ctk.CTk):
                 for m in unused:
                     add_row(m['pkg'], "")
         head.configure(text=text, text_color=color)
+        if has_profile:
+            self._mods_display_order(active)   # скидає незбережений порядок, якщо профіль змінився
+        else:
+            self._mods_pending = None
+        self._update_mod_order_bar(list(reversed(active)))
 
         # Вибір зберігається між перемальовуваннями (пошук, пересканування)
         for iid, key in self._mods_rows.items():
@@ -8996,6 +9181,7 @@ class TruckControlsApp(ctk.CTk):
         self._mod_info_token += 1
         token = self._mod_info_token
         self.btn_mod_toggle.pack_forget()
+        self.mod_move_row.pack_forget()
         self.btn_mod_reveal.pack_forget()
         self.btn_mod_steam.pack_forget()
         # image=None у CTkLabel ламається, якщо стару картинку вже знищено, — тому порожня картинка 1×1
@@ -9020,6 +9206,8 @@ class TruckControlsApp(ctk.CTk):
                                               hover_color=COLOR_SUCCESS_HOVER)
             if enabled or m is not None:
                 self.btn_mod_toggle.pack(side="top", fill="x", padx=4, pady=(0, 6))
+            if enabled and self._mods_view_index() == 0:
+                self.mod_move_row.pack(side="top", fill="x", padx=2, pady=(0, 6))
         self.mod_info_name.configure(text=self._mod_label(pkg, name), text_color=COLOR_TEXT_WHITE,
                                      font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"))
         if ws_id:
@@ -9162,6 +9350,8 @@ class TruckControlsApp(ctk.CTk):
             return
         if is_game_running(self.current_game):
             messagebox.showwarning(self.t('dlg_warning'), self.t('modsort_game_running'))
+            return
+        if not self._confirm_drop_pending():
             return
         path = self.profile_item_path('profile.sii')
         try:
