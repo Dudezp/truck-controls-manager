@@ -63,6 +63,10 @@ for game, appid in A.STEAM_APPS.items():
         print("  head:", [l for l in lines[:12]])
         g = A.group_log_problems(lines, {})
         print("  log groups:", len(g), "errors", sum(x["errors"] for x in g), "warnings", sum(x["warnings"] for x in g))
+        b = A.find_mod_breakages(lines, {})
+        print("  mod breakages:", "ended" if b["ended"] else "CUT OFF",
+              [(f["kind"], f["mods"], f["file"], f["count"], f["near_end"]) for f in b["findings"]],
+              "last errors:", b["last_errors"])
         unknown = [l for l in lines if ("<ERROR>" in l or "<WARNING>" in l) and not A._LOG_LINE_RE.match(l)]
         print("  ERROR/WARNING lines not matched by regex:", len(unknown), unknown[:3])
     crash = home / "game.crash.txt"

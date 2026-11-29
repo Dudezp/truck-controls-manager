@@ -702,6 +702,9 @@ class _ZipModArchive:
             return None
         return self.zf.read(real)
 
+    def has(self, name: str) -> bool:
+        return name.strip('/').lower() in self.names
+
     def close(self):
         self.zf.close()
 
@@ -717,6 +720,9 @@ class _DirModArchive:
         except OSError:
             pass
         return None
+
+    def has(self, name: str) -> bool:
+        return (self.path / name.strip('/')).is_file()
 
     def close(self):
         pass
@@ -1768,6 +1774,147 @@ def group_log_problems(lines: list, workshop_names: dict) -> list:
         prev_mod, prev_open = mod, msg.rstrip().endswith(':')
     return sorted(groups.values(), key=lambda g: (g["kind"] != "mod", -(g["errors"] * 1000 + g["warnings"])))
 
+# Ознаки зламаних і конфліктних файлів модів у game.log
+_LOG_ARCHIVE_FILE = re.compile(r"'<([^|>]+?)\s*\|\s*>(/[^']+)'")
+_LOG_CONTEXT = re.compile(r"^(?:\[\w+\]\s*)?(?:File|Included at) '<")
+_LOG_MAGIC = re.compile(r"does not contain serialised units - missing magic mark", re.I)
+_LOG_UNIT_TAKEN = re.compile(r"The unit name '([^']+)' is already taken")
+_LOG_ACC_CONFLICT = re.compile(r"The accessory '([^']+)' conflicts with the accessory '([^']+)'")
+_LOG_VEH_ACC = re.compile(r"\[Vehicle accessory\]:\s*'([^']+)'\s+(/\S+)")
+_LOG_ACC_MISSING = re.compile(r"\b\w+ accessory is missing", re.I)
+_LOG_MISSING_FILE = re.compile(
+    r"(?:Can ?not|Unable to|Failed to) (?:open|load|find)(?: file)? '?(/?[\w./-]+\.(?:pmd|pmg|pmc|pma|ppd|tobj|dds"
+    r"|mat|sii|sui|ogg|bank|font|png|jpg))\b", re.I)
+_LOG_SHUTDOWN = re.compile(r"Process manager shutdown", re.I)
+# Порядок важливості: що найчастіше валить гру — першим
+BREAKAGE_KINDS = ("acc_missing", "acc_conflict", "bad_file", "missing_file", "unit_conflict")
+_BREAK_TAIL = 25    # скільки останніх рядків журналу вважаємо «моментом вильоту»
+
+def find_mod_breakages(lines: list, workshop_names: dict, resolve=None) -> dict:
+    """Зламані й конфліктні файли модів у game.log.
+    resolve(шлях у грі) -> назва мода або None — пошук файлу в увімкнених модах для рядків без шляху до архіву.
+    Повертає {'findings': [...], 'ended': журнал завершено штатно, 'last_errors': останні <ERROR> перед обривом}."""
+    found = {}
+    acc_paths = {}          # юніт аксесуара -> його файл (з рядків «[Vehicle accessory]: ...»)
+    last_acc = None
+    last_conflict_mods = []
+    ctx = []                # (мод, файл) з рядків-продовжень «File '<...>', line N:» / «Included at ...»
+
+    def mods_of(path):
+        name = resolve(path) if resolve and path else None
+        return [name] if name else []
+
+    def add(kind, key, idx, mods, file="", detail=""):
+        f = found.get((kind, key))
+        if f is None:
+            f = found[(kind, key)] = {"kind": kind, "mods": [], "file": file, "detail": detail,
+                                      "count": 0, "first": idx, "last": idx}
+        for m in mods:
+            if m and m not in f["mods"]:
+                f["mods"].append(m)
+        f["count"] += 1
+        f["last"] = idx
+
+    for idx, line in enumerate(lines):
+        va = _LOG_VEH_ACC.search(line)
+        if va:
+            acc_paths[va.group(1)] = va.group(2)
+            last_acc = va.groups()
+            continue
+        lm = _LOG_LINE_RE.match(line)
+        if not lm or lm.group(2) != "ERROR":
+            continue
+        msg = lm.group(3)
+        arch = _LOG_ARCHIVE_FILE.search(msg)
+        line_mod = _log_mod_name(arch.group(1), workshop_names) if arch else None
+        if _LOG_CONTEXT.match(msg) and msg.rstrip().endswith(':'):
+            ctx.append((line_mod, arch.group(2) if arch else ""))
+            continue
+        ctx_mods = [m for m, _ in ctx if m]
+        if _LOG_MAGIC.search(msg):
+            file = arch.group(2) if arch else ""
+            add("bad_file", file or msg, idx, [line_mod] if line_mod else mods_of(file), file)
+        elif (m := _LOG_UNIT_TAKEN.search(msg)):
+            add("unit_conflict", m.group(1), idx, ctx_mods, ctx[0][1] if ctx else "", m.group(1))
+        elif (m := _LOG_ACC_CONFLICT.search(msg)):
+            mods = []
+            for name in m.groups():
+                mods += mods_of(name if name.startswith('/') else acc_paths.get(name))
+            last_conflict_mods = mods
+            b = m.group(2)
+            add("acc_conflict", m.groups(), idx, mods, b if b.startswith('/') else acc_paths.get(b, ""),
+                f"{m.group(1)} ↔ {b}")
+        elif _LOG_ACC_MISSING.search(msg):
+            mods = last_conflict_mods or mods_of(last_acc[1] if last_acc else None)
+            add("acc_missing", msg.strip(), idx, mods, last_acc[1] if last_acc else "", msg.strip())
+        elif (m := _LOG_MISSING_FILE.search(msg)):
+            mods = [line_mod] if line_mod else ctx_mods
+            add("missing_file", m.group(1), idx, mods, m.group(1))
+        ctx = []
+
+    tail = len(lines) - _BREAK_TAIL
+    ended = any(_LOG_SHUTDOWN.search(l) for l in lines[-30:])
+    findings = list(found.values())
+    for f in findings:
+        f["near_end"] = bool(lines) and not ended and f["last"] >= tail
+    findings.sort(key=lambda f: (not f["near_end"], BREAKAGE_KINDS.index(f["kind"]), not f["mods"], -f["count"]))
+    last_errors = []
+    if lines and not ended and not any(f["near_end"] for f in findings):
+        last_errors = [m.group(3).strip() for l in lines[max(tail, 0):]
+                       if (m := _LOG_LINE_RE.match(l)) and m.group(2) == "ERROR"][-5:]
+    return {"findings": findings, "ended": ended, "last_errors": last_errors}
+
+_LOG_ACTIVE_MOD = re.compile(r"\[mods\] Active (workshop|local) mod (?:ID )?(\S+) \(name: (.*?), version:")
+
+def log_active_mods(lines: list) -> list:
+    """[(пакет, назва)] модів, увімкнених у сесії гри, з рядків «[mods] Active workshop mod ID ...».
+    Профіль після виходу з гри міг змінитися, тож для розбору вильоту це точніше за profile.sii."""
+    out = []
+    for line in lines:
+        m = _LOG_ACTIVE_MOD.search(line)
+        if m:
+            kind, ident, name = m.groups()
+            if kind == 'workshop' and ident.isdigit():
+                pkg = workshop_package_name(ident)
+            else:
+                pkg = re.sub(r'\.(scs|zip)$', '', ident.split('/')[-1], flags=re.I)
+            out.append((pkg, name.strip()))
+    return out
+
+class ModFileLocator:
+    """Шукає файл гри в увімкнених модах, від найвищого пріоритету. Архіви відкриваються лише за потреби."""
+    def __init__(self, mods: list):
+        self.mods = mods            # [(назва, шлях мода)], найвищий пріоритет першим
+        self._open = {}
+        self._cache = {}
+
+    def _archives(self, path: Path) -> list:
+        if path not in self._open:
+            arcs = []
+            for cand in mod_archive_candidates(path):
+                arc = open_mod_archive(cand)
+                if arc is not None:
+                    arcs.append(arc)
+            self._open[path] = arcs
+        return self._open[path]
+
+    def __call__(self, file: str) -> str | None:
+        if not file:
+            return None
+        if file not in self._cache:
+            self._cache[file] = next((name for name, path in self.mods
+                                      if any(a.has(file) for a in self._archives(path))), None)
+        return self._cache[file]
+
+    def close(self):
+        for arcs in self._open.values():
+            for a in arcs:
+                try:
+                    a.close()
+                except Exception:
+                    pass
+        self._open.clear()
+
 _SYSTEM_DIR_RE = re.compile(r'^[A-Za-z]:\\Windows\\', re.I)
 
 def parse_crash_log(text: str) -> list:
@@ -2667,6 +2814,25 @@ LANGUAGES = {
         "report_crashes": "Збоїв у game.crash.txt: {}; останні:",
         "report_suspects": "Підозрювані модулі",
         "report_net": "Мережевих помилок у net.log: {}",
+        "report_breaks": "Проблеми модів у game.log: {}",
+        "report_log_cut": "журнал обірвано",
+        "crash_likely_mod": "🧨 Ймовірний винуватець за game.log: {}",
+        "brk_head": "🧨 Зламані або конфліктні файли модів: {}",
+        "brk_crashed": "Журнал обривається на помилках 🔥, а о {} гра записала збій. Найімовірніше, виліт спричинили саме вони.",
+        "brk_unfinished": "Журнал не завершено штатно: гра вилетіла або ще працює. Помилки 🔥 — останні перед обривом.",
+        "brk_unknown_mod": "мод не визначено",
+        "brk_searching": "шукаю, з якого мода файл…",
+        "brk_last_errors": "  Останні помилки перед обривом журналу:",
+        "brk_bad_file": "зламаний файл: гра не може його прочитати",
+        "brk_bad_file_tip": "Файл пошкоджений або має зайві символи перед «SiiNunit». Оновіть мод або вимкніть його у вкладці «Моди».",
+        "brk_unit_conflict": "конфлікт модів: однаковий об'єкт",
+        "brk_unit_conflict_tip": "Два моди додають об'єкт з однаковою назвою, і гра бере лише один. Зазвичай гра від цього не падає; якщо щось не працює, залиште один із модів.",
+        "brk_acc_conflict": "конфлікт деталей вантажівки",
+        "brk_acc_conflict_tip": "Деталь із мода несумісна з іншою деталлю (наприклад, шасі з кабіною). Не ставте цю комбінацію або вимкніть мод.",
+        "brk_acc_missing": "у вантажівки бракує обов'язкової деталі",
+        "brk_acc_missing_tip": "Після конфлікту деталей у вантажівки не лишилося, наприклад, кабіни. Через це гра часто вилітає в сервісі чи салоні. Оберіть інше шасі або кабіну чи вимкніть мод.",
+        "brk_missing_file": "мод посилається на файл, якого немає",
+        "brk_missing_file_tip": "Мод застарів або потребує іншого мода чи DLC. Оновіть мод або вимкніть його.",
         "report_copied": "Звіт скопійовано в буфер обміну — вставте його (Ctrl+V) на форумі чи в Discord.",
         "btn_open_crash_file": "💥 game.crash.txt",
         "log_view_groups": "Групи",
@@ -3349,6 +3515,25 @@ LANGUAGES = {
         "report_crashes": "Crashes in game.crash.txt: {}; latest:",
         "report_suspects": "Suspect modules",
         "report_net": "Network errors in net.log: {}",
+        "report_breaks": "Mod problems in game.log: {}",
+        "report_log_cut": "log cut off",
+        "crash_likely_mod": "🧨 Likely culprit according to game.log: {}",
+        "brk_head": "🧨 Broken or conflicting mod files: {}",
+        "brk_crashed": "The log stops at the 🔥 errors, and at {} the game recorded a crash. They most likely caused it.",
+        "brk_unfinished": "The log did not end normally: the game crashed or is still running. 🔥 errors are the last ones before the cut.",
+        "brk_unknown_mod": "mod not identified",
+        "brk_searching": "looking up which mod has the file…",
+        "brk_last_errors": "  Last errors before the log was cut off:",
+        "brk_bad_file": "broken file: the game cannot read it",
+        "brk_bad_file_tip": "The file is damaged or has extra characters before “SiiNunit”. Update the mod or disable it on the Mods tab.",
+        "brk_unit_conflict": "mod conflict: same object",
+        "brk_unit_conflict_tip": "Two mods add an object with the same name, and the game keeps only one. This rarely crashes the game; if something does not work, keep only one of the mods.",
+        "brk_acc_conflict": "truck part conflict",
+        "brk_acc_conflict_tip": "A part from the mod is incompatible with another part (e.g. a chassis with a cabin). Avoid this combination or disable the mod.",
+        "brk_acc_missing": "the truck lacks a required part",
+        "brk_acc_missing_tip": "After the part conflict the truck has no cabin (or another required part). This often crashes the game in the service or dealer. Pick another chassis or cabin, or disable the mod.",
+        "brk_missing_file": "the mod refers to a file that does not exist",
+        "brk_missing_file_tip": "The mod is outdated or needs another mod or DLC. Update the mod or disable it.",
         "report_copied": "Report copied to the clipboard — paste it (Ctrl+V) on a forum or in Discord.",
         "btn_open_crash_file": "💥 game.crash.txt",
         "log_view_groups": "Groups",
@@ -7975,11 +8160,17 @@ class TruckControlsApp(ctk.CTk):
         log_file = game_path / 'game.log.txt'
         self.log_lines = []
         self.log_groups = []
+        self.log_breaks = None
+        self.log_mtime = None
+        self._log_key = None
         self.game_version = ""
 
         if log_file.exists():
             try:
                 self.log_lines = log_file.read_text(encoding='utf-8', errors='ignore').splitlines()
+                st = log_file.stat()
+                self.log_mtime = st.st_mtime
+                self._log_key = (str(log_file), st.st_mtime_ns, st.st_size, str(self.get_selected_profile_path()))
             except Exception as e:
                 self.lbl_log_stats.configure(text=self.t('msg_log_read_error').format(e), text_color=COLOR_DANGER)
         if self.log_lines:
@@ -7987,7 +8178,16 @@ class TruckControlsApp(ctk.CTk):
             warnings = sum(1 for l in self.log_lines if "<WARNING>" in l)
             m = next((re.search(r'init ver\.([\w.]+)', l) for l in self.log_lines if 'init ver.' in l), None)
             self.game_version = m.group(1) if m else ""
-            self.log_groups = group_log_problems(self.log_lines, self.get_mod_names())
+            self._log_mod_names = self.get_mod_names()
+            # Назви з самого журналу точніші: це саме ті моди, з якими гра працювала
+            for pkg, name in log_active_mods(self.log_lines):
+                self._log_mod_names[pkg] = name
+                if (ws := workshop_id_from_package(pkg)):
+                    self._log_mod_names[ws] = name
+            self.log_groups = group_log_problems(self.log_lines, self._log_mod_names)
+            cache = getattr(self, '_brk_cache', {})
+            self.log_breaks = cache.get(self._log_key) or find_mod_breakages(self.log_lines, self._log_mod_names)
+            self._start_breakage_resolve()
             stats = self.t('log_stats').format(errors, warnings)
             if self.game_version:
                 stats += f"  ·  {self.t('log_game_version').format(self.game_version)}"
@@ -8035,6 +8235,14 @@ class TruckControlsApp(ctk.CTk):
         outdated = bool(self.game_version and last['build'] and last['build'] != self.game_version)
         if outdated:
             lines.append(self.t('crash_outdated').format(self.game_version))
+        brk = getattr(self, 'log_breaks', None)
+        if brk and self._breakage_crash_time() is not None:
+            culprits = []
+            for f in brk['findings']:
+                if f['near_end']:
+                    culprits += [m for m in f['mods'] if m not in culprits]
+            if culprits:
+                lines.append(self.t('crash_likely_mod').format(", ".join(culprits[:3])))
         self.lbl_crash_summary.configure(text="\n".join(lines), text_color=COLOR_TEXT_MUTED if outdated else "#FCA5A5")
 
     def filter_log_view(self):
@@ -8057,6 +8265,7 @@ class TruckControlsApp(ctk.CTk):
             return
 
         if view == 0:
+            self._render_breakages(box, kw)
             groups = [g for g in self.log_groups if not kw or kw in g['title'].lower() or kw in g['sample'].lower()]
             if not groups:
                 box.insert("end", self.t('log_clean'), "muted")
@@ -8082,6 +8291,94 @@ class TruckControlsApp(ctk.CTk):
             return
         box.insert("end", self.t('log_shown').format(len(lines), total) + "\n\n", "muted")
         box.insert("end", "\n".join(lines), "err" if level == "<ERROR>" else "warn")
+
+    # --- ЗЛАМАНІ ФАЙЛИ МОДІВ У game.log ---
+    def _breakage_crash_time(self):
+        """Час останнього збою з game.crash.txt, якщо журнал обірвався саме на ньому (±5 хв), інакше None."""
+        brk = getattr(self, 'log_breaks', None)
+        crashes = getattr(self, 'crashes', None)
+        mtime = getattr(self, 'log_mtime', None)
+        if not brk or brk['ended'] or not crashes or not mtime or not crashes[-1]['when']:
+            return None
+        when = crashes[-1]['when']
+        return when if abs(when.timestamp() - mtime) < 300 else None
+
+    def _start_breakage_resolve(self):
+        """Фоново шукає в увімкнених модах файли зі знахідок, для яких мод не видно з рядка журналу."""
+        brk = getattr(self, 'log_breaks', None)
+        mods = getattr(self, 'installed_mods', None)
+        if not brk or not mods or brk.get('resolved') or getattr(self, '_brk_thread', None):
+            return
+        if not any(not f['mods'] and f['file'] and f['kind'] != 'missing_file' for f in brk['findings']):
+            return
+        # Моди сесії з журналу; якщо їх там немає — увімкнені в профілі, від найвищого пріоритету
+        session = log_active_mods(self.log_lines) or list(reversed(self._profile_active_mods()))
+        active = [(self._mod_label(pkg, name), mods[pkg]['path']) for pkg, name in session if pkg in mods]
+        if not active:
+            return
+        lines, names, key = self.log_lines, self._log_mod_names, self._log_key
+        holder = {}
+
+        def work():
+            loc = ModFileLocator(active)
+            try:
+                holder['r'] = find_mod_breakages(lines, names, resolve=loc)
+            except Exception:
+                holder['r'] = None
+            finally:
+                loc.close()
+        self._brk_thread = threading.Thread(target=work, daemon=True)
+        self._brk_thread.start()
+
+        def poll():
+            if 'r' not in holder:
+                self.after(300, poll)
+                return
+            self._brk_thread = None
+            result = holder['r']
+            if result is None or getattr(self, '_log_key', None) != key:
+                return
+            result['resolved'] = True
+            self._brk_cache = {key: result}
+            self.log_breaks = result
+            try:
+                self.refresh_crash_summary()
+                self.filter_log_view()
+            except Exception:
+                pass
+        self.after(300, poll)
+
+    def _render_breakages(self, box, kw: str = ""):
+        brk = getattr(self, 'log_breaks', None)
+        if not brk:
+            return
+        items = [f for f in brk['findings'] if (f['mods'] or f['near_end']) and (
+            not kw or kw in " ".join(f['mods'] + [f['file'], f['detail']]).lower())]
+        last = [] if kw else brk['last_errors']
+        if not items and not last:
+            return
+        box.insert("end", self.t('brk_head').format(len(items)) + "\n", "head_mod")
+        if not brk['ended']:
+            when = self._breakage_crash_time()
+            box.insert("end", (self.t('brk_crashed').format(when.strftime("%d.%m.%Y %H:%M")) if when
+                               else self.t('brk_unfinished')) + "\n", "warn")
+        box.insert("end", "\n")
+        unknown = self.t('brk_searching') if getattr(self, '_brk_thread', None) else self.t('brk_unknown_mod')
+        for f in items:
+            box.insert("end", f"  {'🔥' if f['near_end'] else '•'} {', '.join(f['mods']) or unknown}",
+                       "err" if f['near_end'] else "head_mod")
+            box.insert("end", f"  —  {self.t('brk_' + f['kind'])}" + (f"  ×{f['count']}" if f['count'] > 1 else "") + "\n",
+                       "warn" if f['kind'] == 'unit_conflict' else "err")
+            if f['file']:
+                box.insert("end", f"     {f['file']}\n", "muted")
+            if f['detail'] and f['detail'] != f['file']:
+                box.insert("end", f"     {f['detail'][:200]}\n", "muted")
+            box.insert("end", f"     {self.t('brk_' + f['kind'] + '_tip')}\n", "ok")
+        if last:
+            box.insert("end", self.t('brk_last_errors') + "\n", "warn")
+            for e in last:
+                box.insert("end", f"     {e[:220]}\n", "muted")
+        box.insert("end", "\n")
 
     # --- ДІАГНОСТИКА ЗБОЇВ І МЕРЕЖІ ---
     def _insert_link(self, box, text: str, url: str):
@@ -8259,6 +8556,13 @@ class TruckControlsApp(ctk.CTk):
         lines.append(t('report_log').format(errors, warnings))
         for g in getattr(self, 'log_groups', [])[:6]:
             lines.append(f"  - {g['title']}: E{g['errors']} W{g['warnings']}")
+        brk = getattr(self, 'log_breaks', None)
+        items = [f for f in brk['findings'] if f['mods'] or f['near_end']] if brk else []
+        if items:
+            lines.append(t('report_breaks').format(len(items)) + ("" if brk['ended'] else f" ({t('report_log_cut')})"))
+            for f in items[:6]:
+                lines.append(f"  - {'[END] ' if f['near_end'] else ''}{t('brk_' + f['kind'])}: "
+                             f"{', '.join(f['mods']) or '?'} {f['file']}".rstrip())
         lines.append("")
         if crashes:
             lines.append(t('report_crashes').format(len(crashes)))
@@ -8383,6 +8687,7 @@ class TruckControlsApp(ctk.CTk):
         self.installed_mods = mods
         self.render_mods_view()
         self.refresh_save_slots()
+        self._start_breakage_resolve()
 
     def _profile_active_mods(self, profile=None) -> list:
         p = self.profile_item_path('profile.sii', profile)
