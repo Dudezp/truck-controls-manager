@@ -120,7 +120,8 @@ STEAM_APPS = {
 PROFILE_FILES = ("controls.sii", "config.cfg", "config_local.cfg")
 GLOBAL_FILES = ("global_controls.sii",)
 PRESET_MANIFEST = "tcm_preset.json"
-TAB_KEYS = ("tab_controls", "tab_tweaks", "tab_saves", "tab_mods", "tab_radio", "tab_logs", "tab_clean_mods", "tab_settings")
+# Профіль і сейви — першою: одразу видно, який профіль вибрано (рівень, пробіг тощо)
+TAB_KEYS = ("tab_saves", "tab_controls", "tab_tweaks", "tab_mods", "tab_radio", "tab_logs", "tab_clean_mods", "tab_settings")
 
 # Часті питання: (номер у перекладах faq_qN/faq_aN, вкладка для кнопки переходу або None)
 FAQ_ITEMS = (
@@ -5132,14 +5133,9 @@ class TruckControlsApp(ctk.CTk):
         )
         self.tabview.grid(row=2, column=0, padx=16, pady=4, sticky="nsew")
 
-        self.tab_controls = self.tabview.add(self.t('tab_controls'))
-        self.tab_tweaks = self.tabview.add(self.t('tab_tweaks'))
-        self.tab_saves = self.tabview.add(self.t('tab_saves'))
-        self.tab_mods = self.tabview.add(self.t('tab_mods'))
-        self.tab_radio = self.tabview.add(self.t('tab_radio'))
-        self.tab_logs = self.tabview.add(self.t('tab_logs'))
-        self.tab_clean_mods = self.tabview.add(self.t('tab_clean_mods'))
-        self.tab_settings = self.tabview.add(self.t('tab_settings'))
+        # Атрибут вкладки має ту саму назву, що й ключ перекладу (self.tab_saves тощо)
+        for key in TAB_KEYS:
+            setattr(self, key, self.tabview.add(self.t(key)))
 
         self._build_tab_controls()
         self._build_tab_tweaks()
